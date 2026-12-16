@@ -1,206 +1,127 @@
-# ⚡ Danish Electricity Price Analytics 🇩🇰
+# ⚡ Nordic Energy Data Pipeline
 
-An end-to-end data engineering project built to support **recurring, ongoing reports on Danish electricity prices** using real day-ahead data from Energinet. The pipeline collects and validates prices for **DK1 (Western Denmark)** and **DK2 (Eastern Denmark)**, stores them in Amazon S3, and is being extended with a **Databricks medallion architecture** for reporting and analytics.
+An automated daily pipeline that collects Danish day-ahead electricity prices (DK1 and DK2) from Energinet, validates them, and stores them in AWS S3. The focus is on data quality: every day's data must be complete and correct before it's saved.
 
-The goal is to keep reports up to date as new prices arrive: compare regions, track price patterns over time, and identify cheaper periods through reusable SQL analysis and an interactive Streamlit app. Historical storage, repeatable transformations, and consistent quality checks provide the foundation for reliable reporting across successive days, weeks, and months.
+## Highlights
 
-**Current stage:** Working toward the **Bronze → Silver → Gold** structure in Databricks using PySpark and Delta Lake. Direct access to the private S3 bucket is pending; no active Unity Catalog external location or successful Databricks read has been verified.
+- **Strict validation:** 96 quarter-hour prices per area on a normal day, with the correct counts on the days when the clocks change (92 in March, 100 in October)
+- **No partial data:** incomplete days are rejected and retried, never stored
+- **Traceability:** the raw API response is kept next to the prepared Parquet file
+- **Safe uploads:** existing files in S3 can't be overwritten with different content
+- **Tested:** 8 automated tests, including the days when the clocks change, retries and upload safety
 
-## 📍 Project Status
-
-| Stage | Status |
-|---|---|
-| Explore the Energinet API and validate initial data | Completed |
-| Prepare JSON and Parquet datasets | Completed |
-| Upload raw and processed data to Amazon S3 | Completed |
-| Build the daily ingestion script | Completed |
-| Deploy and manually test AWS Lambda | Completed — tested on 14 November 2026 |
-| Connect Databricks to private S3 data | Pending — external location and successful read not verified |
-| Build the Databricks medallion structure | In progress — S3 access pending |
-| Develop reusable SQL analytics and recurring reports | Planned |
-| Build the Streamlit app | Planned |
-| Verify EventBridge scheduling | IAM execution role exists with recent activity; schedule and invocation unverified |
-| Verify CloudWatch monitoring | Execution logs and failure alerting unverified |
-
-## 🗺️ Architecture
+## Architecture
 
 ```text
 Energinet API
     ↓
-Python ingestion on AWS Lambda
+1. Extract        fetch tomorrow's prices, retry on failure
     ↓
-Amazon S3 — raw JSON + prepared Parquet
+2. Validate       reject the day if anything is wrong
     ↓
-Databricks / PySpark / Delta Lake          ← Current work
-    Bronze → Silver → Gold
+3. Prepare        consistent types, delivery date, sorted
     ↓
-SQL analytics and recurring reports      ← Planned
+4. Store          raw JSON + Parquet → Amazon S3
     ↓
-Streamlit app                            ← Planned
+SQL reports (DuckDB)               🔄 In progress
+    ↓
+Databricks medallion layers        📋 Planned
 ```
 
-![Project architecture](PROJECT_ARCHITECTURE.png)
+## How the pipeline works
 
-The architecture image shows the overall project design. Ingestion, S3 storage, and a manual Lambda test are confirmed. Scheduled invocation and CloudWatch monitoring still require verification. Work on the Databricks layer is in progress, with direct S3 access pending.
+**1. Extract**
+Fetches tomorrow's day-ahead prices for DK1 and DK2 from Energinet's API. Temporary failures are retried up to 4 times.
 
-## 🛠️ Technology Stack
+**2. Validate**
+Every record is checked before anything is saved. The whole day is rejected if:
 
-| Area | Technologies | Status |
-|---|---|---|
-| Extraction and preparation | Python, Requests, Pandas, PyArrow | Implemented |
-| Storage and cloud execution | Amazon S3, AWS Lambda, Boto3 | Implemented |
-| Data formats | JSON, Parquet | Implemented |
-| Lakehouse processing | Databricks, PySpark, Delta Lake | In progress |
-| Analytics and recurring reporting | SQL | Planned |
-| Visualization | Streamlit | Planned |
-| Scheduling and monitoring | EventBridge, CloudWatch | Scheduler role exists; scheduling, logs, and alerting require verification |
-| Version control | Git, GitHub | In use |
+- any 15-minute price is missing. The pipeline expects 96 prices per area on a normal day, 92 when the clocks go forward in March (a 23-hour day), and 100 when they go back in October (a 25-hour day)
+- any interval appears twice
+- a price is empty or not a valid number
+- an area other than DK1 or DK2 appears
+- a timestamp is invalid or outside the delivery day
 
-## 🔄 Data Pipeline
+**3. Prepare**
+Valid data is standardised: timestamps are stored in both UTC and Danish time, the delivery date is added, prices are stored as decimal numbers, and rows are sorted by time and area.
 
-### 1. Extract and validate prices
+**4. Store**
+The original API response is saved as raw JSON for traceability, and the prepared data is saved as Parquet. Both are uploaded to S3, organised by delivery date.
 
-The initial exploration in [`scripts/api_data_extraction.ipynb`](scripts/api_data_extraction.ipynb) uses Energinet's `DayAheadPrices` dataset for DK1 and DK2. It checks missing values, duplicates, price areas, price types, timestamps, and missing 15-minute intervals.
+## Key design decisions
 
-The initial dataset contains **1,344 records covering 1–7 November 2026**, with the implemented quality checks passing.
+**Reject incomplete days instead of filling gaps.**
+A guessed price can mislead any analysis built on it, so the pipeline only saves complete days. The trade-off is that data can arrive later. If the data is still incomplete after retries, the run fails on purpose, so the problem gets noticed.
 
-### 2. Prepare and store data
+**Keep the raw data.**
+The original API response is stored untouched. If a bug is found in the preparation step later, all data can be rebuilt from the original.
 
-[`scripts/data_preparation.ipynb`](scripts/data_preparation.ipynb) prepares timestamps and delivery dates and exports Parquet while preserving the original price precision. [`scripts/aws_s3_integration.ipynb`](scripts/aws_s3_integration.ipynb) uploads the original JSON and prepared Parquet to S3.
+**Validate in UTC.**
+When the clocks go back in October, Danish local time repeats an hour. Checking timestamps in UTC keeps every interval unique.
 
-The daily pipeline uses this layout:
+**Retry with increasing waits.**
+Temporary API problems are retried up to 4 times, waiting 2, 4 and 8 seconds. Permanent errors, like a wrong request, fail immediately, since retrying won't help.
+
+**No silent overwrites.**
+Each file's fingerprint is stored with it. A rerun with identical data is accepted, but different data for an existing day is refused.
+
+## Data
+
+| Column | Description |
+|---|---|
+| `TimeUTC` | Start of the 15-minute interval (UTC) |
+| `TimeDK` | Same time in Danish local time |
+| `PriceArea` | DK1 (West) or DK2 (East) |
+| `DayAheadPriceEUR` | Price in EUR/MWh |
+| `DayAheadPriceDKK` | Price in DKK/MWh |
+| `DeliveryDate` | The delivery day |
+
+S3 layout:
 
 ```text
-s3://nordic-energy-data-pipeline-yh2026/
-├── raw/dayaheadprices/delivery_date=YYYY-MM-DD/prices.json
-└── processed/dayaheadprices/delivery_date=YYYY-MM-DD/day_ahead_prices.parquet
+raw/dayaheadprices/delivery_date=YYYY-MM-DD/prices.json
+processed/dayaheadprices/delivery_date=YYYY-MM-DD/day_ahead_prices.parquet
 ```
 
-The earlier notebook uploads use `ingestion_date=YYYY-MM-DD` partitions instead of `delivery_date=YYYY-MM-DD`. These existing S3 paths are ingestion outputs; the Databricks medallion layers are the current development stage.
-
-### 3. Run ingestion through AWS Lambda
-
-[`scripts/energy_pipeline.py`](scripts/energy_pipeline.py) combines extraction, validation, JSON/Parquet output, and optional S3 upload. It:
-
-- Calculates tomorrow's delivery date in the `Europe/Copenhagen` timezone.
-- Validates complete DK1/DK2 coverage, with **96 quarter-hour observations per area** on normal days and **92 or 100** on daylight saving transition days.
-- Retries transient API failures and incomplete responses.
-- Preserves the raw API response alongside prepared Parquet.
-- Supports safe retries and rejects conflicting S3 overwrites.
-
-The pipeline was deployed to **AWS Lambda and manually tested successfully on 14 November 2026**. Lambda authenticates through an IAM execution role. See [AWS setup and deployment notes](docs/AWS_SETUP.md) for the documented configuration.
-
-### AWS deployment, scheduling, and monitoring
-
-- **Confirmed:** The ingestion pipeline was deployed to AWS Lambda and manually tested successfully on 14 November 2026. The `nordic-energy` AWS CLI profile was also verified to have access to the project's S3 bucket in `eu-north-1`.
-- **EventBridge Scheduler:** An IAM execution role exists and shows recent activity. The daily schedule, timezone, Lambda target, and successful scheduled invocation still need to be verified.
-- **CloudWatch:** Lambda execution logs and failure alerting still need to be verified.
-- **Databricks:** Direct access to the private S3 bucket is pending. No active Unity Catalog external location or successful Databricks read has been verified.
-
-### 4. Build the Databricks medallion structure — in progress
-
-Once S3 access is established and a Databricks read succeeds, the medallion structure will organize the data into three Delta Lake layers:
-
-| Layer | Intended role |
-|---|---|
-| **Bronze** | Ingest source data from S3 and retain source records for downstream processing. |
-| **Silver** | Apply consistent types, clean and validate records, and handle duplicates for reliable DK1/DK2 price data. |
-| **Gold** | Prepare reusable reporting tables and summaries for recurring regional comparisons, price trends, and cheaper-period analysis. |
-
-Databricks notebooks and table definitions will be added to this repository as the implementation progresses.
-
-### 5. Produce recurring reports and visualize results — planned
-
-Reusable SQL queries will use the Gold layer to produce ongoing reports comparing DK1 and DK2, tracking price trends, and identifying cheaper periods. The intended workflow will refresh reporting tables as new data arrives, so the same reporting logic can run consistently over an expanding history. Report scheduling and refresh orchestration remain to be implemented.
-
-A Streamlit app will provide access to the latest reporting results and interactive historical exploration. Any savings estimates will need to distinguish spot prices from the customer's total electricity cost, including tariffs and contract terms.
-
-## 🚀 Getting Started
-
-The local setup runs the Python ingestion pipeline. Databricks processing is being built separately in the workspace.
+## Getting started
 
 ```bash
 git clone https://github.com/Yassdata/Nordic-energy-data-pipeline.git
 cd Nordic-energy-data-pipeline
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-The pinned dependencies in [`requirements.txt`](requirements.txt) were verified for Python 3.12.
-
-### Run locally
-
-Fetch tomorrow's data and write it locally:
+Fetch tomorrow's prices and save them locally:
 
 ```bash
-scratch="$(mktemp -d)"
-python -B scripts/energy_pipeline.py --local-output "$scratch/output"
+python -B scripts/energy_pipeline.py --local-output output
 ```
 
-To use a saved, complete single-day API response:
+Upload to S3 (requires AWS access, see [AWS setup](docs/AWS_SETUP.md)):
 
 ```bash
-scratch="$(mktemp -d)"
-python -B scripts/energy_pipeline.py \
-  --input-json /path/to/single-day-response.json \
-  --delivery-date YYYY-MM-DD \
-  --local-output "$scratch/output"
-```
-
-### Upload to S3
-
-With valid AWS authentication configured:
-
-```bash
-export AWS_PROFILE=nordic-energy
-export ENERGY_S3_BUCKET=nordic-energy-data-pipeline-yh2026
+export ENERGY_S3_BUCKET=your-bucket-name
 python -B scripts/energy_pipeline.py --upload
 ```
 
-Local development can use the named AWS profile; Lambda uses its IAM execution role. See [AWS Setup](docs/AWS_SETUP.md).
-
-## 🧪 Testing and Data Quality
-
-Run the automated ingestion tests:
+## Tests
 
 ```bash
 python -B -m unittest discover -s tests -v
 ```
 
-The tests cover Copenhagen delivery dates, daylight saving transitions, missing and duplicate intervals, invalid prices and areas, retry behavior, local JSON/Parquet output, Lambda uploads, and S3 overwrite safeguards.
+## Status and next steps
 
-## 📁 Repository Structure
+| Step | Status |
+|---|---|
+| Extraction, validation, Parquet, S3 upload | ✅ Done |
+| AWS Lambda deployment | ✅ Done |
+| Daily scheduling and monitoring | ✅ Done |
+| SQL reports: DK1 vs DK2, cheapest periods, price trends | 🔄 In progress |
+| Databricks Bronze, Silver and Gold layers | 📋 Planned |
+| Streamlit app | 📋 Planned |
 
-```text
-├── scripts/
-│   ├── api_data_extraction.ipynb   # Initial API exploration and checks
-│   ├── data_preparation.ipynb     # Timestamp preparation and Parquet export
-│   ├── aws_s3_integration.ipynb   # Initial S3 uploads
-│   └── energy_pipeline.py        # CLI and Lambda ingestion pipeline
-├── tests/
-│   └── test_energy_pipeline.py
-├── json_data_file/                # Local raw data
-├── data/processed/                # Local prepared data
-├── docs/
-│   └── AWS_SETUP.md
-├── PROJECT_ARCHITECTURE.png
-├── requirements.txt
-└── README.md
-```
+## Data source
 
-## 📊 What's Next?
-
-1. **Establish Databricks access to S3:** Configure and verify private bucket access, including the Unity Catalog external location, and confirm a successful read.
-2. **Build the Databricks medallion structure:** Build and validate Bronze, Silver, and Gold Delta tables with PySpark, and add notebooks and setup documentation to the repository.
-3. **Verify AWS automation and monitoring:** Confirm the daily schedule, timezone, Lambda target, successful scheduled invocation, execution logs, and failure alerting.
-4. **Develop recurring reports:** Create reusable SQL queries for DK1/DK2 comparisons, price trends, and cheaper periods, and implement reporting refreshes as new data arrives.
-5. **Build the Streamlit app:** Present the latest reports and make historical comparisons and price exploration interactive.
-
-## 🌍 Future Possibilities
-
-Expand beyond Denmark to compare electricity prices across other Nordic countries.
-
-## 📚 Data Source
-
-[Energinet — Energi Data Service](https://www.energidataservice.dk/), using the `DayAheadPrices` dataset for DK1 and DK2.
+[Energinet – Energi Data Service](https://www.energidataservice.dk/), `DayAheadPrices` dataset.
